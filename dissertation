@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""
+Google Scholar Screening → Include / Exclude
+
+Usage (macOS):
+  source .venv/bin/activate
+  python scholar_screen.py --in scholar_results.csv --out screened.csv --criteria criteria.yml --emit-splits --report --sep ","
+
+Features
+- Deterministic screening with YAML criteria (year window, required groups, negative filters).
+- Flexible header aliases for Scholar CSV.
+- Outputs Decision/Reason; optional included.csv / excluded.csv; optional summary.
+
+Only dependency: PyYAML
+  pip install pyyaml
+"""
+from __future__ import annotations
+import argparse
+import csv
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import yaml
+
+# ----------------------------
+# Header handling
+# ----------------------------
+FIELD_ALIASES = {
+    'title': {'title', 'document title'},
+    'authors': {'authors', 'author'},
+    'year': {'year', 'publication year', 'pubyear', 'date'},
+    'abstract': {'abstract', 'summary', 'description'},
+    'link': {'link', 'url', 'pdf', 'full text link'},
+    'journal': {'journal', 'source', 'venue'},
+    'type': {'type', 'publication type', 'doctype'},
+    'language': {'language', 'lang'},
+}
+
+def norm_header(h: str) -> str:
+    return (h or '').strip().lower()
+
+def find_field(row: Dict[str, str], key: str) -> str:
+    aliases = FIELD_ALIASES.get(key, {key})
+    for k, v in row.items():
+        if norm_header(k) in aliases:
+            return (v or '').strip()
+    return ''
+
+# ----------------------------
+# Criteria defaults
+# ----------------------------
+DEFAULT_CRITERIA = {
+    'window': {'year_min': 2015, 'year_max': 2025},
+    'language': {'allowed': ['en', 'eng', 'english']},
+    'include_any': {
+        'population': ['child', 'children', 'adolescent', 'adolescents', 'youth', 'teen', 'teens', 'girl', 'boy'],
+        'topic': [
+            'refugee', 'refugees', 'asylum', 'asylum-seeker', 'asylum seekers',
+            'idp', 'internally displaced', 'displacement', 'forcibly displaced',
+            'stateless', 'resettlement', 'camp', 'encampment', 'returnee',
+            'border crossing', 'pushback'
+        ],
+        'methods': [
+            'interview', 'focus group', 'ethnograph', 'survey', 'regression',
+            'randomized', 'quasi-experimental', 'longitudinal', 'case study',
+            'systematic review', 'meta-analysis', 'content analysis', 'thematic analysis'
+        ],
+        'region': [
+            'thailand', 'myanmar', 'burma', 'thai-myanmar', 'thai – myanmar', 'thai myanmar', 'thai–myanmar',
+            'border town', 'mae sot', 'myawaddy', 'tak province', 'kayin', 'karen',
+            'rakhine', 'arakan', 'yangon', 'bangladesh', "cox's bazar",
+            'rohingya', 'rohinja', 'rohinga'
+        ],
+    },
+    'exclude_any': {
+        'pubtype': ['editorial', 'commentary', 'comment', 'letter to the editor', 'viewpoint', 'news'],
+        'biomedical': [
+            'cell migration', 'molecular migration', 'protein migration', 'ion migration',
+            'electrophoresis', 'tumor migration', 'cancer cell', 'materials migration',
+            'microstructure', 'diffusion coefficient'
+        ],
+        'nonhuman': ['animal model', 'mice', 'rat', 'murine', 'drosophila', 'zebrafish'],
+        'econ_trade': ['labor migration policy (macro)', 'trade migration flows', 'international trade flows'],
+    },
+    'require': {
+        'abstract_present': True,
+        'fields_for_match': ['abstract'],          # search only abstract by default
+        'all_groups': ['population', 'topic'],     # both must match
+        'any_groups': ['methods', 'region'],       # at least one of these must match
+    },
+}
+
+# ----------------------------
+# Decisions
+# ----------------------------
+class Decision:
+    __slots__ = ('include', 'reason')
+    def __init__(self, include: bool, reason: str):
+        self.include = include
+        self.reason = reason
+
+# ----------------------------
+# Utilities
+# ----------------------------
+def in_year_window(year_text: str, year_min: int, year_max: int) -> Tuple[bool, Optional[int]]:
+    m = re.search(r"(19|20)\d{2}", year_text or '')
+    year = int(m.group(0)) if m else None
+    if year is None:
+        return False, None
+    return (year_min <= year <= year_max), year
+
+def contains_any(text: str, keywords: List[str]) -> bool:
+    blob = (text or '').lower()
+    return any(kw.lower() in blob for kw in keywords)
+
+def get_blob(row: Dict[str, str], fields: List[str]) -> str:
+    vals = []
+    for f in fields:
+        vals.append(find_field(row, f))
+    return "\n".join(v for v in vals if v)
+
+# ----------------------------
+# Core screening logic
+# ----------------------------
+def decide(row: Dict[str, str], crit: Dict) -> Decision:
+    title = find_field(row, 'title')
+    abstract = find_field(row, 'abstract')
+    doctype = find_field(row, 'type')
+    language = find_field(row, 'language')
+    year_text = find_field(row, 'year')
+
+    # 1) Year window
+    window = crit.get('window', {})
+    y_ok, _ = in_year_window(year_text, window.get('year_min', 2015), window.get('year_max', 2025))
+    if not y_ok:
+        return Decision(False, f"Out of year window: {year_text or 'unknown'}")
+
+    # 2) Publication type exclusion (title+type)
+    if contains_any((doctype + " " + title), crit.get('exclude_any', {}).get('pubtype', [])):
+        return Decision(False, "Excluded pub type")
+
+    # 3) Language (only if language column exists)
+    if language:
+        allowed = [s.lower() for s in crit.get('language', {}).get('allowed', [])]
+        if allowed and language.strip().lower() not in allowed:
+            return Decision(False, f"Language not allowed: {language}")
+
+    # 4) Negative keyword filters (biomedical, nonhuman, etc.) across title+abstract
+    neg_lists = crit.get('exclude_any', {})
+    neg_terms = []
+    for k, lst in neg_lists.items():
+        if k == 'pubtype':
+            continue
+        neg_terms.extend(lst or [])
+    if neg_terms and contains_any((title + " " + abstract), neg_terms):
+        return Decision(False, "Excluded by negative keywords")
+
+    # 5) Abstract required?
+    req = crit.get('require', {})
+    if req.get('abstract_present', False) and not abstract:
+        return Decision(False, "No abstract")
+
+    # 6) Matching scope
+    fields = req.get('fields_for_match', ['abstract'])
+    search_blob = get_blob(row, fields)
+
+    # 7) Required groups: every named group must match ≥1 keyword
+    inc = crit.get('include_any', {})
+    all_groups = req.get('all_groups', [])
+    for group in all_groups:
+        kws = inc.get(group, [])
+        if not kws or not contains_any(search_blob, kws):
+            return Decision(False, f"Missing required group: {group}")
+
+    # 8) Any-groups: at least one group must match
+    any_groups = req.get('any_groups', [])
+    if any_groups:
+        ok_any = any(contains_any(search_blob, inc.get(group, [])) for group in any_groups)
+        if not ok_any:
+            return Decision(False, f"Missing any-group match: {', '.join(any_groups)}")
+
+    return Decision(True, "All required groups matched")
+
+# ----------------------------
+# I/O helpers
+# ----------------------------
+def read_csv(path: Path) -> List[Dict[str, str]]:
+    with path.open(newline='', encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+        return [dict(r) for r in reader]
+
+def write_csv(path: Path, rows: List[Dict[str, str]], fieldnames: List[str], sep: str = ",") -> None:
+    with path.open('w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter=sep)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+
+# ----------------------------
+# CLI & main
+# ----------------------------
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Screen Google Scholar CSV for Include/Exclude")
+    p.add_argument('--in', dest='inp', type=Path, required=True, help='Input CSV (Google Scholar export)')
+    p.add_argument('--out', dest='out', type=Path, default=Path('screened.csv'), help='Output CSV path')
+    p.add_argument('--criteria', type=Path, default=None, help='YAML file with screening criteria')
+    p.add_argument('--emit-splits', action='store_true', help='Also write included.csv and excluded.csv')
+    p.add_argument('--print-includes', action='store_true', help='Print included titles to console')
+    p.add_argument('--report', action='store_true', help='Print a short summary report')
+    p.add_argument('--sep', type=str, default=",", choices=[",",";","\\t"], help='Output delimiter (comma/semicolon/tab)')
+    return p.parse_args(argv)
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    # Load criteria
+    crit = DEFAULT_CRITERIA.copy()
+    if args.criteria and args.criteria.exists():
+        with args.criteria.open('r', encoding='utf-8') as f:
+            user_crit = yaml.safe_load(f) or {}
+        # shallow merge
+        for k, v in user_crit.items():
+            if isinstance(v, dict) and isinstance(crit.get(k), dict):
+                crit[k].update(v)
+            else:
+                crit[k] = v
+
+    rows = read_csv(args.inp)
+    if not rows:
+        print(f"No rows found in {args.inp}")
+        return
+
+    # Compute decisions
+    out_rows: List[Dict[str, str]] = []
+    includes, excludes = [], []
+
+    base_fields = list(rows[0].keys())
+    extra_fields = ['Decision', 'Reason']
+    fieldnames = base_fields + [f for f in extra_fields if f not in base_fields]
+
+    for r in rows:
+        dec = decide(r, crit)
+        r2 = dict(r)
+        r2['Decision'] = 'Include' if dec.include else 'Exclude'
+        r2['Reason'] = dec.reason
+        out_rows.append(r2)
+        (includes if dec.include else excludes).append(r2)
+
+    # Write main output
+    write_csv(args.out, out_rows, fieldnames, sep=args.sep)
+
+    # Optional splits
+    if args.emit_splits:
+        write_csv(Path('included.csv'), includes, fieldnames, sep=args.sep)
+        write_csv(Path('excluded.csv'), excludes, fieldnames, sep=args.sep)
+
+    # Optional printing
+    if args.print_includes:
+        for r in includes:
+            title = find_field(r, 'title') or '(untitled)'
+            print(title)
+
+    # Optional report
+    if args.report:
+        total = len(out_rows)
+        n_inc = len(includes)
+        n_exc = len(excludes)
+        reasons = {}
+        for r in excludes:
+            reasons[r.get('Reason','(none)')] = reasons.get(r.get('Reason','(none)'), 0) + 1
+        print(f"\n=== Screening Report ===")
+        print(f"Total records: {total}")
+        print(f"Included:      {n_inc} ({(n_inc/total*100):.1f}%)")
+        print(f"Excluded:      {n_exc} ({(n_exc/total*100):.1f}%)")
+        if reasons:
+            print("\nTop exclusion reasons:")
+            for reason, cnt in sorted(reasons.items(), key=lambda kv: kv[1], reverse=True)[:8]:
+                print(f"  - {reason}: {cnt}")
+
+    print(f"Wrote {len(out_rows)} records → {args.out}")
+    if args.emit_splits:
+        print(f"Wrote splits: included.csv ({len(includes)}), excluded.csv ({len(excludes)})")
+
+if __name__ == '__main__':
+    main()
